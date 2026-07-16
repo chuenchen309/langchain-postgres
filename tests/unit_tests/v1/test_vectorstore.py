@@ -11,6 +11,7 @@ from sqlalchemy import select
 from langchain_postgres.vectorstores import (
     SUPPORTED_OPERATORS,
     PGVector,
+    _create_vector_extension,
 )
 from tests.unit_tests.fake_embeddings import FakeEmbeddings
 from tests.unit_tests.fixtures.filtering_test_cases import (
@@ -1073,3 +1074,42 @@ def test_validate_operators() -> None:
         "$not",
         "$or",
     ]
+
+
+class _FakeConnection:
+    """Minimal stand-in for a sqlalchemy Connection that records executed SQL.
+
+    _create_vector_extension only calls .execute() and .commit(), so this
+    lets us assert on the emitted statement without a live database.
+    """
+
+    def __init__(self) -> None:
+        self.executed: List[Any] = []
+
+    def execute(self, statement: Any) -> None:
+        self.executed.append(statement)
+
+    def commit(self) -> None:
+        pass
+
+
+def test_create_vector_extension_default_mode() -> None:
+    """Default mode issues the plain CREATE EXTENSION statement."""
+    conn = _FakeConnection()
+    _create_vector_extension(conn)  # type: ignore[arg-type]
+    assert len(conn.executed) == 1
+    sql = str(conn.executed[0])
+    assert "CREATE EXTENSION IF NOT EXISTS vector" in sql
+
+
+def test_create_vector_extension_function_mode() -> None:
+    """ "function" mode uses create_extension(), required on managed Postgres
+    services (e.g. Azure Cosmos DB for PostgreSQL) that reject CREATE
+    EXTENSION with a permission-denied error.
+    """
+    conn = _FakeConnection()
+    _create_vector_extension(conn, "function")  # type: ignore[arg-type]
+    assert len(conn.executed) == 1
+    sql = str(conn.executed[0])
+    assert sql == "SELECT create_extension('vector');"
+    assert "CREATE EXTENSION" not in sql

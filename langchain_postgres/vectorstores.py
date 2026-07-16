@@ -14,6 +14,7 @@ from typing import (
     Generator,
     Iterable,
     List,
+    Literal,
     Optional,
     Sequence,
     Tuple,
@@ -234,11 +235,21 @@ def _results_to_docs(docs_and_scores: Any) -> List[Document]:
     return [doc for doc, _ in docs_and_scores]
 
 
-def _create_vector_extension(conn: Connection) -> None:
-    statement = sqlalchemy.text(
-        "SELECT pg_advisory_xact_lock(1573678846307946496);"
-        "CREATE EXTENSION IF NOT EXISTS vector;"
-    )
+def _create_vector_extension(
+    conn: Connection,
+    create_extension_mode: Literal["extension", "function"] = "extension",
+) -> None:
+    if create_extension_mode == "function":
+        # Some managed Postgres services (e.g. Azure Cosmos DB for
+        # PostgreSQL) reject CREATE EXTENSION with a permission-denied
+        # error and require using the create_extension() function instead.
+        # https://learn.microsoft.com/en-us/azure/cosmos-db/postgresql/reference-extensions
+        statement = sqlalchemy.text("SELECT create_extension('vector');")
+    else:
+        statement = sqlalchemy.text(
+            "SELECT pg_advisory_xact_lock(1573678846307946496);"
+            "CREATE EXTENSION IF NOT EXISTS vector;"
+        )
     conn.execute(statement)
     conn.commit()
 
@@ -386,6 +397,7 @@ class PGVector(VectorStore):
         engine_args: Optional[dict[str, Any]] = None,
         use_jsonb: bool = True,
         create_extension: bool = True,
+        create_extension_mode: Literal["extension", "function"] = "extension",
         async_mode: bool = False,
     ) -> None:
         """Initialize the PGVector store.
@@ -415,6 +427,12 @@ class PGVector(VectorStore):
             create_extension: If True, will create the vector extension if it
                 doesn't exist. disabling creation is useful when using ReadOnly
                 Databases.
+            create_extension_mode: How to create the vector extension.
+                "extension" (default) issues ``CREATE EXTENSION IF NOT EXISTS
+                vector``. "function" issues ``SELECT create_extension('vector')``
+                instead, which is required on managed Postgres services (e.g.
+                Azure Cosmos DB for PostgreSQL) that reject CREATE EXTENSION
+                with a permission-denied error.
         """
         self.async_mode = async_mode
         self.embedding_function = embeddings
@@ -455,6 +473,7 @@ class PGVector(VectorStore):
 
         self.use_jsonb = use_jsonb
         self.create_extension = create_extension
+        self.create_extension_mode = create_extension_mode
 
         if not use_jsonb:
             # Replace with a deprecation warning.
@@ -504,7 +523,7 @@ class PGVector(VectorStore):
         assert self._engine, "engine not found"
         try:
             with self._engine.connect() as conn:
-                _create_vector_extension(conn)
+                _create_vector_extension(conn, self.create_extension_mode)
         except Exception as e:
             raise Exception(f"Failed to create vector extension: {e}") from e
 
@@ -512,7 +531,7 @@ class PGVector(VectorStore):
         assert self._async_engine, "_async_engine not found"
 
         async with self._async_engine.begin() as conn:
-            await conn.run_sync(_create_vector_extension)
+            await conn.run_sync(_create_vector_extension, self.create_extension_mode)
 
     def create_tables_if_not_exists(self) -> None:
         with self._make_sync_session() as session:
